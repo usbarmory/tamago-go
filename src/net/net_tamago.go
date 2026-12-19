@@ -11,6 +11,7 @@ import (
 	"internal/poll"
 	"io"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -24,6 +25,10 @@ var SocketFunc func(ctx context.Context, net string, family, sotype int, laddr, 
 // Network file descriptor.
 type netFD struct {
 	c interface{}
+
+	// closed is set by Close: later calls report ErrClosed, whatever the
+	// SocketFunc implementation returns, as on other platforms.
+	closed atomic.Bool
 
 	// immutable until Close
 	listener bool
@@ -81,14 +86,21 @@ func socket(ctx context.Context, net string, family, sotype, proto int, _ bool, 
 }
 
 func (fd *netFD) Read(p []byte) (n int, err error) {
-	return fd.c.(Conn).Read(p)
+	if n, err = fd.c.(Conn).Read(p); err != nil && fd.closed.Load() {
+		err = ErrClosed
+	}
+	return
 }
 
 func (fd *netFD) Write(p []byte) (nn int, err error) {
-	return fd.c.(Conn).Write(p)
+	if nn, err = fd.c.(Conn).Write(p); err != nil && fd.closed.Load() {
+		err = ErrClosed
+	}
+	return
 }
 
 func (fd *netFD) Close() error {
+	fd.closed.Store(true)
 	return fd.c.(io.Closer).Close()
 }
 
@@ -104,6 +116,9 @@ func (fd *netFD) accept() (f *netFD, err error) {
 	f = &netFD{family: fd.family, sotype: fd.sotype, net:fd.net}
 
 	if f.c, err = fd.c.(Listener).Accept(); err != nil {
+		if fd.closed.Load() {
+			err = ErrClosed
+		}
 		return nil, err
 	}
 
